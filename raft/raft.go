@@ -16,6 +16,7 @@ package raft
 
 import (
 	"errors"
+	"math/rand"
 
 	pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 )
@@ -135,6 +136,8 @@ type Raft struct {
 	heartbeatTimeout int
 	// baseline of election interval
 	electionTimeout int
+
+	electionTimeoutRandomized int
 	// number of ticks since it reached last heartbeatTimeout.
 	// only leader keeps heartbeatElapsed.
 	heartbeatElapsed int
@@ -165,40 +168,160 @@ func newRaft(c *Config) *Raft {
 		panic(err.Error())
 	}
 	// Your Code Here (2A).
-	return nil
+	raft := &Raft{
+		id:               c.ID,
+		RaftLog:          newLog(c.Storage),
+		Prs:              make(map[uint64]*Progress),
+		votes:            make(map[uint64]bool),
+		heartbeatTimeout: c.HeartbeatTick,
+		electionTimeout:  c.ElectionTick,
+	}
+	for _, peer := range c.peers {
+		raft.Prs[peer] = &Progress{
+			Match: 0,
+			Next:  1,
+		}
+	}
+	return raft
 }
 
 // sendAppend sends an append RPC with new entries (if any) and the
 // current commit index to the given peer. Returns true if a message was sent.
 func (r *Raft) sendAppend(to uint64) bool {
 	// Your Code Here (2A).
-	return false
+	// prevLogIndex := r.Prs[to].Next - 1
+	// prevTerm, err := r.RaftLog.Term(prevLogIndex)
+	//if err != nil {
+	//	// r.sendSnapshot(to)
+	//	return false
+	//}
+
+	m := pb.Message{
+		MsgType: pb.MessageType_MsgAppend,
+		To:      to,
+		From:    r.id,
+		Term:    r.Term,
+		// LogTerm: prevTerm,
+		// Index:   prevLogIndex,
+		// Commit:  r.RaftLog.committed,
+		Entries: make([]*pb.Entry, 0),
+	}
+	// 期望覆盖或者追加到 follower 上的日志集合
+	nextEntries := r.RaftLog.entries[r.Prs[to].Next-r.RaftLog.dummyIndex:]
+	for i := range nextEntries {
+		m.Entries = append(m.Entries, &nextEntries[i])
+	}
+	r.msgs = append(r.msgs, m)
+	return true
 }
 
 // sendHeartbeat sends a heartbeat RPC to the given peer.
 func (r *Raft) sendHeartbeat(to uint64) {
 	// Your Code Here (2A).
+	m := pb.Message{
+		MsgType: pb.MessageType_MsgHeartbeat,
+		To:      to,
+		From:    r.id,
+		Term:    r.Term,
+	}
+	r.msgs = append(r.msgs, m)
+	return
+}
+
+func (r *Raft) broadcastRequestVote() {
+	// 发起投票
+	if len(r.Prs) == 1 { // 只有自己一个节点，直接当选 leader， 不然过不了测试
+		r.becomeLeader()
+		return
+	}
+	for id := range r.Prs {
+		if id == r.id {
+			continue
+		}
+		m := pb.Message{
+			MsgType: pb.MessageType_MsgRequestVote,
+			To:      id,
+			From:    r.id,
+			Term:    r.Term,
+		}
+		r.msgs = append(r.msgs, m)
+	}
 }
 
 // tick advances the internal logical clock by a single tick.
 func (r *Raft) tick() {
 	// Your Code Here (2A).
+	r.heartbeatElapsed += 1
+	r.electionElapsed += 1
+
+	switch r.State {
+	case StateFollower:
+		if r.electionElapsed >= r.electionTimeoutRandomized { // 超时出发点选举， 讲msghup消息写入step， step里进行处理
+			r.Step(pb.Message{
+				MsgType: pb.MessageType_MsgHup,
+				From:    r.id,
+			})
+		}
+	case StateCandidate:
+		if r.electionElapsed >= r.electionTimeoutRandomized { // NOTE: 使用随机超时时间
+			r.Step(pb.Message{
+				MsgType: pb.MessageType_MsgHup,
+				From:    r.id,
+			})
+		}
+	case StateLeader:
+		if r.heartbeatElapsed >= r.heartbeatTimeout {
+			for id := range r.Prs {
+				if id == r.id {
+					continue
+				}
+				r.sendHeartbeat(id)
+			}
+			r.heartbeatElapsed = 0
+		}
+	}
 }
 
 // becomeFollower transform this peer's state to Follower
 func (r *Raft) becomeFollower(term uint64, lead uint64) {
 	// Your Code Here (2A).
+	r.Lead = lead
+	r.Term = term
+	r.State = StateFollower
+	r.electionElapsed = 0
+	r.electionTimeoutRandomized = r.electionTimeout + rand.Intn(r.electionTimeout) // NOTE 每次转换为 follower 都要重新随机化选举超时时间
+	r.heartbeatElapsed = 0
+	r.Vote = None // NOTE 转换为 follower 后重置投票记录, 不然无法通过测试 TestLeaderCycle2AA
+
 }
 
 // becomeCandidate transform this peer's state to candidate
 func (r *Raft) becomeCandidate() {
 	// Your Code Here (2A).
+	r.Term += 1
+	r.Vote = r.id
+	r.State = StateCandidate
+	r.electionElapsed = 0
+	r.electionTimeoutRandomized = r.electionTimeout + rand.Intn(r.electionTimeout)
+	r.heartbeatElapsed = 0
+	r.votes = make(map[uint64]bool)
+	r.votes[r.id] = true
 }
 
 // becomeLeader transform this peer's state to leader
 func (r *Raft) becomeLeader() {
 	// Your Code Here (2A).
 	// NOTE: Leader should propose a noop entry on its term
+	r.State = StateLeader
+	r.heartbeatElapsed = 0
+	r.electionElapsed = 0
+	// 发出心跳
+	for id := range r.Prs {
+		if id == r.id {
+			continue
+		}
+		r.sendHeartbeat(id)
+	}
 }
 
 // Step the entrance of handle message, see `MessageType`
@@ -207,20 +330,138 @@ func (r *Raft) Step(m pb.Message) error {
 	// Your Code Here (2A).
 	switch r.State {
 	case StateFollower:
+		switch m.MsgType {
+		case pb.MessageType_MsgRequestVote:
+			r.handleRequestVote(m)
+		case pb.MessageType_MsgAppend:
+			r.handleAppendEntries(m)
+		case pb.MessageType_MsgHeartbeat:
+			r.handleHeartbeat(m)
+		case pb.MessageType_MsgSnapshot:
+			r.handleSnapshot(m)
+		case pb.MessageType_MsgHup:
+			r.becomeCandidate()
+			r.broadcastRequestVote()
+		}
 	case StateCandidate:
+		switch m.MsgType {
+		case pb.MessageType_MsgRequestVote:
+			r.handleRequestVote(m)
+		case pb.MessageType_MsgRequestVoteResponse:
+			r.handleRequestVoteResponse(m)
+		case pb.MessageType_MsgAppend:
+			r.handleAppendEntries(m)
+		case pb.MessageType_MsgHeartbeat:
+			r.handleHeartbeat(m)
+		case pb.MessageType_MsgSnapshot:
+			r.handleSnapshot(m)
+		case pb.MessageType_MsgHup:
+			r.becomeCandidate()
+			r.broadcastRequestVote()
+		}
 	case StateLeader:
+		switch m.MsgType {
+		case pb.MessageType_MsgRequestVote:
+			r.handleRequestVote(m)
+		case pb.MessageType_MsgAppend:
+			r.handleAppendEntries(m)
+		case pb.MessageType_MsgHeartbeat:
+			r.handleHeartbeat(m)
+		case pb.MessageType_MsgSnapshot:
+			r.handleSnapshot(m)
+		case pb.MessageType_MsgBeat: // NOTE: leader 收到 MsgBeat 消息后向所有 follower 发送心跳, 供测试使用
+			// 向所有 follower 发送心跳
+			for id := range r.Prs {
+				if id != r.id {
+					r.sendHeartbeat(id)
+				}
+			}
+		}
 	}
 	return nil
+}
+
+// 候选者给follower发起投票请求，follower收到后进行处理
+func (r *Raft) handleRequestVote(m pb.Message) {
+	if m.Term < r.Term { // HACK 是返回reject的m还是直接return
+		return
+	}
+	if m.Term > r.Term {
+		r.becomeFollower(m.Term, None)
+	}
+
+	canVote := r.Vote == None || r.Vote == m.From
+	if canVote {
+		r.Vote = m.From
+	}
+
+	r.msgs = append(r.msgs, pb.Message{
+		From:    r.id,
+		To:      m.From,
+		Term:    r.Term,
+		MsgType: pb.MessageType_MsgRequestVoteResponse,
+		Reject:  !canVote,
+	})
+}
+
+// pb.Message{From: id, To: 1, Term: r.Term, MsgType: pb.MessageType_MsgRequestVoteResponse, Reject: !vote})
+// 候选者收到follower的投票回复，进行处理
+func (r *Raft) handleRequestVoteResponse(m pb.Message) {
+	if m.Term < r.Term {
+		return
+	}
+	if m.Term > r.Term {
+		r.becomeFollower(m.Term, None)
+		return
+	}
+	// 记录投票
+	if !m.Reject {
+		r.votes[m.From] = true
+	} else {
+		r.votes[m.From] = false
+	}
+
+	// 统计得票数
+	granted := 0
+	rejected := 0
+	for _, vote := range r.votes {
+		if vote {
+			granted++
+		} else {
+			rejected++
+		}
+	}
+
+	// 计算仲裁数
+	quorum := len(r.Prs)/2 + 1
+
+	// 得票超过多数，当选 leader
+	if granted >= quorum {
+		r.becomeLeader()
+	}
+	// 拒绝票超过多数，回到 follower
+	if rejected >= quorum {
+		r.becomeFollower(r.Term, None)
+	}
 }
 
 // handleAppendEntries handle AppendEntries RPC request
 func (r *Raft) handleAppendEntries(m pb.Message) {
 	// Your Code Here (2A).
+	if m.Term < r.Term {
+		return
+	}
+	r.becomeFollower(m.Term, m.From)
+
 }
 
 // handleHeartbeat handle Heartbeat RPC request
 func (r *Raft) handleHeartbeat(m pb.Message) {
 	// Your Code Here (2A).
+	if m.Term < r.Term {
+		return
+	}
+	r.becomeFollower(m.Term, m.From)
 }
 
 // handleSnapshot handle Snapshot RPC request
