@@ -168,6 +168,7 @@ func newRaft(c *Config) *Raft {
 		panic(err.Error())
 	}
 	// Your Code Here (2A).
+	hs, _, _ := c.Storage.InitialState()
 	raft := &Raft{
 		id:               c.ID,
 		RaftLog:          newLog(c.Storage),
@@ -175,6 +176,10 @@ func newRaft(c *Config) *Raft {
 		votes:            make(map[uint64]bool),
 		heartbeatTimeout: c.HeartbeatTick,
 		electionTimeout:  c.ElectionTick,
+		electionElapsed:  c.ElectionTick + rand.Intn(c.ElectionTick), // 随机超时
+		State:            StateFollower,
+		Term:             hs.Term, // NOTE: 从 Storage 中恢复 term 和 vote
+		Vote:             hs.Vote, // TestLeaderSyncFollowerLog2AB 测试用例要求重启后恢复之前的 vote
 	}
 	for _, peer := range c.peers {
 		raft.Prs[peer] = &Progress{
@@ -189,21 +194,21 @@ func newRaft(c *Config) *Raft {
 // current commit index to the given peer. Returns true if a message was sent.
 func (r *Raft) sendAppend(to uint64) bool {
 	// Your Code Here (2A).
-	// prevLogIndex := r.Prs[to].Next - 1
-	// prevTerm, err := r.RaftLog.Term(prevLogIndex)
-	//if err != nil {
-	//	// r.sendSnapshot(to)
-	//	return false
-	//}
+	prevLogIndex := r.Prs[to].Next - 1 // NOTE: 重点！！！ 发送 AppendEntries 消息时，PrevLogIndex 是 follower 上日志不匹配的 index 的前一个位置
+	prevTerm, err := r.RaftLog.Term(prevLogIndex)
+	if err != nil {
+		// r.sendSnapshot(to)
+		return false
+	}
 
 	m := pb.Message{
 		MsgType: pb.MessageType_MsgAppend,
 		To:      to,
 		From:    r.id,
 		Term:    r.Term,
-		// LogTerm: prevTerm,
-		// Index:   prevLogIndex,
-		// Commit:  r.RaftLog.committed,
+		LogTerm: prevTerm, // NOTE follower收到append消息后会检查这个 prevTerm 是否和自己日志中 prevLogIndex 位置的日志 term 匹配，来判断日志是否匹配
+		Index:   prevLogIndex,
+		Commit:  r.RaftLog.committed, // NOTE  Leader 通过 Commit 字段告诉 Follower 哪些日志可以安全应用了
 		Entries: make([]*pb.Entry, 0),
 	}
 	// 期望覆盖或者追加到 follower 上的日志集合
@@ -223,6 +228,7 @@ func (r *Raft) sendHeartbeat(to uint64) {
 		To:      to,
 		From:    r.id,
 		Term:    r.Term,
+		Commit:  r.RaftLog.committed, // NOTE Leader 通过 Commit 字段告诉 Follower 哪些日志可以安全应用了
 	}
 	r.msgs = append(r.msgs, m)
 	return
@@ -230,10 +236,12 @@ func (r *Raft) sendHeartbeat(to uint64) {
 
 func (r *Raft) broadcastRequestVote() {
 	// 发起投票
-	if len(r.Prs) == 1 { // 只有自己一个节点，直接当选 leader， 不然过不了测试
+	if len(r.Prs) == 1 { // 只有自己一个节点，直接当选 leader
 		r.becomeLeader()
 		return
 	}
+	lastIndex := r.RaftLog.LastIndex()
+	lastTerm, _ := r.RaftLog.Term(lastIndex)
 	for id := range r.Prs {
 		if id == r.id {
 			continue
@@ -243,6 +251,8 @@ func (r *Raft) broadcastRequestVote() {
 			To:      id,
 			From:    r.id,
 			Term:    r.Term,
+			Index:   lastIndex, // candidate 最后日志的 index
+			LogTerm: lastTerm,  // candidate 最后日志的 term
 		}
 		r.msgs = append(r.msgs, m)
 	}
@@ -309,19 +319,27 @@ func (r *Raft) becomeCandidate() {
 }
 
 // becomeLeader transform this peer's state to leader
+// NOTE 不用发送心跳
 func (r *Raft) becomeLeader() {
 	// Your Code Here (2A).
 	// NOTE: Leader should propose a noop entry on its term
 	r.State = StateLeader
+	r.Lead = r.id
 	r.heartbeatElapsed = 0
 	r.electionElapsed = 0
-	// 发出心跳
+
 	for id := range r.Prs {
 		if id == r.id {
-			continue
+			// Leader 自己：Match = LastIndex（已有日志都确认）
+			r.Prs[id].Next = r.RaftLog.LastIndex() + 1
+			r.Prs[id].Match = r.RaftLog.LastIndex()
+		} else {
+			// 其他节点：Match = 0（待确认）
+			r.Prs[id].Next = r.RaftLog.LastIndex() + 1
+			r.Prs[id].Match = 0
 		}
-		r.sendHeartbeat(id)
 	}
+	r.Step(pb.Message{MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{}}}) // NOTE leader 当选后追加一个空日志, 让日志复制机制把这个空日志复制到 follower 上, 以此来提交之前的日志, 通过测试 TestLeaderCycle2AA
 }
 
 // Step the entrance of handle message, see `MessageType`
@@ -363,10 +381,16 @@ func (r *Raft) Step(m pb.Message) error {
 		switch m.MsgType {
 		case pb.MessageType_MsgRequestVote:
 			r.handleRequestVote(m)
+		case pb.MessageType_MsgPropose: // NOTE: leader 收到 MsgPropose 消息后追加日志并广播给 follower
+			r.handlePropose(m)
+		case pb.MessageType_MsgAppendResponse: // NOTE: leader 收到 MsgAppendResponse 消息后更新 follower 的进度，并根据 follower 的进度进行日志提交
+			r.handleAppendResponse(m)
 		case pb.MessageType_MsgAppend:
 			r.handleAppendEntries(m)
 		case pb.MessageType_MsgHeartbeat:
 			r.handleHeartbeat(m)
+		case pb.MessageType_MsgHeartbeatResponse: // NOTE leader 收到心跳回复，如果回复拒绝了，说明 follower 的 term 比 leader 大了，leader 要变成 follower；如果回复接受了，说明 follower 的日志落后了，leader 继续发送 AppendEntries 消息
+			r.handleHeartbeatResponse(m)
 		case pb.MessageType_MsgSnapshot:
 			r.handleSnapshot(m)
 		case pb.MessageType_MsgBeat: // NOTE: leader 收到 MsgBeat 消息后向所有 follower 发送心跳, 供测试使用
@@ -381,17 +405,109 @@ func (r *Raft) Step(m pb.Message) error {
 	return nil
 }
 
+func (r *Raft) handleAppendResponse(m pb.Message) {
+	if m.Term > r.Term {
+		r.becomeFollower(m.Term, r.Lead)
+		return
+	}
+	if m.Reject {
+		// Follower 拒绝，日志不匹配，根据 follower 返回的 index 更新 Next
+		// follower 返回的是可能匹配的位置的前一个，所以 Next = m.Index + 1
+		r.Prs[m.From].Next = m.Index + 1
+		r.sendAppend(m.From) // 重新发送 AppendEntries 消息
+		return
+	}
+	// Follower 接受了，更新 Match 和 Next
+	r.Prs[m.From].Next = m.Index + 1
+	r.Prs[m.From].Match = m.Index
+	// 检查是否可以推进 committed
+	oldCommitted := r.RaftLog.committed
+	r.updateCommit()
+	if r.RaftLog.committed > oldCommitted {
+		r.broadcastAppendEntry() // NOTE committed 发生变化了，说明有新的日志可以提交了，广播 AppendEntries 消息让 follower 也提交
+	}
+}
+
+// TODO 待优化
+func (r *Raft) updateCommit() {
+	// 找到大多数节点都确认的 index
+	// 遍历所有可能的 commit index，看是否超过半数
+	for idx := r.RaftLog.LastIndex(); idx > r.RaftLog.committed; idx-- {
+		count := 0
+		for id := range r.Prs {
+			if r.Prs[id].Match >= idx {
+				count++
+			}
+		}
+		if count > len(r.Prs)/2 {
+			// 还需要检查这条日志的 term 是否是当前 term
+			term, _ := r.RaftLog.Term(idx)
+			if term == r.Term {
+				r.RaftLog.committed = idx
+				break
+			}
+		}
+	}
+}
+
+// NOTE handlePropose 追加从上层应用接收到的新日志，并广播给 follower
+func (r *Raft) handlePropose(m pb.Message) {
+	r.appendEntry(m.Entries) // 追加日志到 leader 的日志中, 还没有提交
+	// leader 处于领导权禅让，停止接收新的请求
+	if r.leadTransferee != None {
+		return
+	}
+	r.Prs[r.id].Match = r.RaftLog.LastIndex()
+	r.Prs[r.id].Next = r.RaftLog.LastIndex() + 1
+	if len(r.Prs) == 1 { // 如果是单节点，直接commit
+		r.RaftLog.committed = r.RaftLog.LastIndex() // NOTE: 单节点直接 commit
+	} else { // 多节点，广播日志给follower
+		r.broadcastAppendEntry()
+	}
+}
+
+func (r *Raft) broadcastAppendEntry() {
+	for id := range r.Prs {
+		if id == r.id {
+			continue
+		}
+		r.sendAppend(id)
+	}
+}
+
+func (r *Raft) appendEntry(ents []*pb.Entry) {
+	for _, ent := range ents {
+		ent.Index = r.RaftLog.LastIndex() + 1
+		ent.Term = r.Term
+		r.RaftLog.entries = append(r.RaftLog.entries, *ent)
+	}
+}
+
 // 候选者给follower发起投票请求，follower收到后进行处理
 func (r *Raft) handleRequestVote(m pb.Message) {
-	if m.Term < r.Term { // HACK 是返回reject的m还是直接return
+	if m.Term < r.Term {
+		// candidate term 更低，拒绝
+		r.msgs = append(r.msgs, pb.Message{
+			From:    r.id,
+			To:      m.From,
+			Term:    r.Term,
+			MsgType: pb.MessageType_MsgRequestVoteResponse,
+			Reject:  true,
+		})
 		return
 	}
 	if m.Term > r.Term {
 		r.becomeFollower(m.Term, None)
 	}
 
+	// 检查 candidate 的日志是否至少和自己一样新
+	// Raft 论文: voter 拒绝投票如果自己的日志比 candidate 更新
+	lastIndex := r.RaftLog.LastIndex()
+	lastTerm, _ := r.RaftLog.Term(lastIndex)
+	logOK := m.LogTerm > lastTerm || (m.LogTerm == lastTerm && m.Index >= lastIndex)
+
 	canVote := r.Vote == None || r.Vote == m.From
-	if canVote {
+	if canVote && logOK {
 		r.Vote = m.From
 	}
 
@@ -400,7 +516,7 @@ func (r *Raft) handleRequestVote(m pb.Message) {
 		To:      m.From,
 		Term:    r.Term,
 		MsgType: pb.MessageType_MsgRequestVoteResponse,
-		Reject:  !canVote,
+		Reject:  !(canVote && logOK),
 	})
 }
 
@@ -446,22 +562,108 @@ func (r *Raft) handleRequestVoteResponse(m pb.Message) {
 }
 
 // handleAppendEntries handle AppendEntries RPC request
+// TODO 待优化， 目前的实现过于简单，效率不高， 可以通过二分查找来优化日志匹配的效率，follower返回第一个冲突的日志的 index 和 term，leader 根据这个信息来回退日志，直到找到匹配的日志为止
 func (r *Raft) handleAppendEntries(m pb.Message) {
 	// Your Code Here (2A).
 	if m.Term < r.Term {
+		r.msgs = append(r.msgs, pb.Message{
+			From:    r.id,
+			To:      m.From,
+			Term:    r.Term,
+			MsgType: pb.MessageType_MsgAppendResponse,
+			Reject:  true,
+		})
 		return
 	}
+
 	r.becomeFollower(m.Term, m.From)
 
+	if m.Index > 0 {
+		localTerm, err := r.RaftLog.Term(m.Index)
+		if err != nil || localTerm != m.LogTerm { // 日志不匹配，拒绝
+			// 返回一个能帮助 leader 回退的 index
+			// 如果 prevLogIndex > follower lastIndex，返回 lastIndex
+			// 否则返回 prevLogIndex - 1，让 leader 每次都能前进
+			rejectIndex := m.Index
+			if rejectIndex > r.RaftLog.LastIndex() {
+				rejectIndex = r.RaftLog.LastIndex()
+			} else {
+				rejectIndex = m.Index - 1
+			}
+			r.msgs = append(r.msgs, pb.Message{
+				From:    r.id,
+				To:      m.From,
+				Term:    r.Term,
+				MsgType: pb.MessageType_MsgAppendResponse,
+				Reject:  true,
+				Index:   rejectIndex,
+			})
+			return
+		}
+	}
+	// 日志匹配，追加日志
+	for _, entry := range m.Entries {
+		if entry.Index <= r.RaftLog.LastIndex() {
+			// 已有此 index 的日志，检查是否冲突
+			localTerm, _ := r.RaftLog.Term(entry.Index)
+			if localTerm != entry.Term {
+				// 冲突，删除从这里开始的日志
+				r.RaftLog.entries = r.RaftLog.entries[:entry.Index-r.RaftLog.dummyIndex]
+				r.RaftLog.entries = append(r.RaftLog.entries, *entry)
+				// 更新 stabled：被覆盖的日志变成 unstable
+				if entry.Index <= r.RaftLog.stabled {
+					r.RaftLog.stabled = entry.Index - 1
+				}
+			}
+			// term 相同，跳过（已有）
+		} else {
+			// 新日志，追加
+			r.RaftLog.entries = append(r.RaftLog.entries, *entry)
+		}
+	}
+
+	// 更新commited
+	if m.Commit > r.RaftLog.committed { // NOTE: leader 通过 Commit 字段告诉 follower 哪些日志可以安全应用了，follower 收到后更新自己的 committed，提交之前需要检查一下 m.Commit 是否超过了自己日志的最后 index，不能提交没有的日志
+		lastNewIndex := m.Index + uint64(len(m.Entries))
+		r.RaftLog.committed = min(m.Commit, lastNewIndex)
+	}
+	r.msgs = append(r.msgs, pb.Message{
+		From:    r.id,
+		To:      m.From,
+		Term:    r.Term,
+		MsgType: pb.MessageType_MsgAppendResponse,
+		Reject:  false,
+		Index:   r.RaftLog.LastIndex(), // 返回 follower 实际的 lastIndex
+	})
 }
 
 // handleHeartbeat handle Heartbeat RPC request
+// 接收心跳包，重置超时，称为跟随者，回发心跳包的resp
 func (r *Raft) handleHeartbeat(m pb.Message) {
 	// Your Code Here (2A).
-	if m.Term < r.Term {
-		return
+	heartBeatResp := pb.Message{
+		MsgType: pb.MessageType_MsgHeartbeatResponse,
+		From:    r.id,
+		To:      m.From,
+		Term:    r.Term,
+		Commit:  r.RaftLog.committed, // 如果leader的committed大于follower的，说明有新的日志可以提交了，告诉leader自己的committed，让leader知道可以提交哪些日志了
 	}
-	r.becomeFollower(m.Term, m.From)
+	if r.Term > m.Term { // 比leader的term还大， leader收到后要变成follower
+		heartBeatResp.Reject = true
+	} else {
+		r.becomeFollower(m.Term, m.From)
+	}
+	r.msgs = append(r.msgs, heartBeatResp)
+}
+
+func (r *Raft) handleHeartbeatResponse(m pb.Message) {
+	if m.Reject {
+		r.becomeFollower(m.Term, m.From)
+	} else {
+		if r.Prs[m.From].Match < r.RaftLog.LastIndex() { //NOTE 重要！！！ 如果 follower 的日志落后了，说明有新的日志可以复制了，leader 继续发送 AppendEntries 消息
+			r.sendAppend(m.From)
+		}
+	}
 }
 
 // handleSnapshot handle Snapshot RPC request

@@ -70,14 +70,22 @@ type Ready struct {
 type RawNode struct {
 	Raft *Raft
 	// Your Data Here (2A).
-
+	prevSoftSt *SoftState // 上一次 Ready 时的 SoftState,用于比较raft节点时候有配置变更
+	prevHardSt pb.HardState
 }
 
 // NewRawNode returns a new RawNode given configuration and a list of raft peers.
 func NewRawNode(config *Config) (*RawNode, error) {
 	// Your Code Here (2A).
+	hardSt, _, _ := config.Storage.InitialState()
+	raft := newRaft(config)
 	rn := &RawNode{
-		Raft: newRaft(config),
+		Raft: raft,
+		prevSoftSt: &SoftState{
+			Lead:      raft.Lead,
+			RaftState: raft.State,
+		},
+		prevHardSt: hardSt,
 	}
 	return rn, nil
 }
@@ -147,20 +155,52 @@ func (rn *RawNode) Step(m pb.Message) error {
 // Ready returns the current point-in-time state of this RawNode.
 func (rn *RawNode) Ready() Ready {
 	// Your Code Here (2A).
+	ready := Ready{
+		Messages:         rn.Raft.msgs,                      // 需要发送给其他节点的raft消息
+		Entries:          rn.Raft.RaftLog.unstableEntries(), // 写入到 Storage 的日志进行持久化 【stabled+1，last】, 新日志需先写入磁盘，防止丢失
+		CommittedEntries: rn.Raft.RaftLog.nextEnts(),        //待 apply (applied，committed] 之间的日志,提交后需应用到状态机
+	}
+	if rn.isSoftStateUpdate() {
+		ready.SoftState = &SoftState{
+			Lead:      rn.Raft.Lead,
+			RaftState: rn.Raft.State,
+		}
+	}
+	if rn.isHardStateUpdate() {
+		ready.HardState = pb.HardState{
+			Term:   rn.Raft.Term,
+			Vote:   rn.Raft.Vote,
+			Commit: rn.Raft.RaftLog.committed,
+		}
+	}
 
-	return Ready{}
+	return ready
+}
+
+// softStateUpdate 检查 SoftState 是否有更新
+func (rn *RawNode) isSoftStateUpdate() bool {
+	return rn.Raft.Lead != rn.prevSoftSt.Lead || rn.Raft.State != rn.prevSoftSt.RaftState
+}
+
+// hardStateUpdate 检查 HardState 是否有更新
+func (rn *RawNode) isHardStateUpdate() bool {
+	return rn.Raft.Term != rn.prevHardSt.Term || rn.Raft.Vote != rn.prevHardSt.Vote ||
+		rn.Raft.RaftLog.committed != rn.prevHardSt.Commit
 }
 
 // HasReady called when RawNode user need to check if any Ready pending.
 func (rn *RawNode) HasReady() bool {
 	// Your Code Here (2A).
-	return false
+	return len(rn.Raft.msgs) != 0 || len(rn.Raft.RaftLog.unstableEntries()) != 0 || len(rn.Raft.RaftLog.nextEnts()) != 0 ||
+		rn.isSoftStateUpdate() || rn.isHardStateUpdate()
 }
 
 // Advance notifies the RawNode that the application has applied and saved progress in the
 // last Ready results.
 func (rn *RawNode) Advance(rd Ready) {
 	// Your Code Here (2A).
+	// 处理完ready后推进状态机
+
 }
 
 // GetProgress return the Progress of this node and its peers, if this

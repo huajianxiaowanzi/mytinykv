@@ -57,16 +57,18 @@ type RaftLog struct {
 // to the state that it just commits and applies the latest snapshot.
 func newLog(storage Storage) *RaftLog {
 	// Your Code Here (2A).
-	idx, _ := storage.LastIndex()
-	entries, _ := storage.Entries(0, idx+1)
+	firstIndex, _ := storage.FirstIndex()
+	lastIndex, _ := storage.LastIndex()
+	entries, _ := storage.Entries(firstIndex, lastIndex+1)
+	hardSt, _, _ := storage.InitialState() // NOTE 这里的 commit 是上一次 snapshot 的 commit，applied 也是上一次 snapshot 的 commit
 	RaftLog := &RaftLog{
 		storage:         storage,
-		committed:       idx,
-		applied:         idx,
-		stabled:         idx,
+		applied:         firstIndex - 1, // NOTE 两种情况
+		committed:       hardSt.Commit,
+		stabled:         lastIndex,
 		entries:         entries,
 		pendingSnapshot: nil,
-		dummyIndex:      0,
+		dummyIndex:      firstIndex,
 	}
 	return RaftLog
 }
@@ -89,27 +91,50 @@ func (l *RaftLog) allEntries() []pb.Entry {
 // unstableEntries return all the unstable entries
 func (l *RaftLog) unstableEntries() []pb.Entry {
 	// Your Code Here (2A).
-	return l.entries[l.stabled+1:]
+	// stabled 是已持久化的最后 index
+	// entries[i] 对应 index = dummyIndex + i
+	// 所以 entries[stabled - dummyIndex + 1:] 是未持久化的
+	if len(l.entries) == 0 {
+		return []pb.Entry{}
+	}
+	offset := l.stabled - l.dummyIndex + 1
+	if offset >= uint64(len(l.entries)) {
+		return []pb.Entry{}
+	}
+	return l.entries[offset:]
 }
 
 // nextEnts returns all the committed but not applied entries
 func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	// Your Code Here (2A).
-	return l.entries[l.applied+1 : l.committed+1]
+	diff := l.dummyIndex - 1
+	return l.entries[l.applied-diff : l.committed-diff]
 }
 
 // LastIndex return the last index of the log entries
 func (l *RaftLog) LastIndex() uint64 {
 	// Your Code Here (2A).
-	return l.entries[len(l.entries)-1].Index + l.dummyIndex
+	if len(l.entries) == 0 {
+		return l.stabled
+	}
+	return l.entries[len(l.entries)-1].Index
 }
 
 // Term return the term of the entry in the given index
 func (l *RaftLog) Term(i uint64) (uint64, error) {
 	// Your Code Here (2A).
-	term, err := l.storage.Term(i)
-	if err != nil {
-		return 0, err
+	// 先查 entries（未持久化的日志）
+	if i >= l.dummyIndex {
+		offset := i - l.dummyIndex
+		if offset < uint64(len(l.entries)) {
+			return l.entries[offset].Term, nil
+		}
 	}
-	return term, nil
+	// 再查 storage（已持久化的日志）
+	return l.storage.Term(i)
+}
+
+func (r *RaftLog) commit(idx uint64) {
+	r.committed = idx
+	return
 }
