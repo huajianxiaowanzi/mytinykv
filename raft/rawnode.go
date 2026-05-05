@@ -200,7 +200,20 @@ func (rn *RawNode) HasReady() bool {
 func (rn *RawNode) Advance(rd Ready) {
 	// Your Code Here (2A).
 	// 处理完ready后推进状态机
+	rn.Raft.msgs = nil
+	rn.Raft.RaftLog.stabled += uint64(len(rd.CommittedEntries)) // NOTE stabled 指针更新
+	rn.Raft.RaftLog.applied += uint64(len(rd.CommittedEntries)) // applied 指针更新
+	if rd.SoftState != nil {                                    // 更新上一次的 SoftState
+		rn.prevSoftSt = rd.SoftState
+	}
+	if !isEmptyHardState(rd.HardState) { // 更新上一次的 HardState
+		rn.prevHardSt = rd.HardState
+	}
 
+}
+
+func isEmptyHardState(st pb.HardState) bool {
+	return isHardStateEqual(st, pb.HardState{})
 }
 
 // GetProgress return the Progress of this node and its peers, if this
