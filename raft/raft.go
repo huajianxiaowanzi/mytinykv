@@ -168,7 +168,10 @@ func newRaft(c *Config) *Raft {
 		panic(err.Error())
 	}
 	// Your Code Here (2A).
-	hs, _, _ := c.Storage.InitialState()
+	hs, conState, _ := c.Storage.InitialState()
+	if c.peers == nil { //NOTE 不加这个过不了2B测试。 如果没有指定 peers，就从 Storage 中恢复 peers。 新集群开始时有c.peers, 重启就得从配置中恢复peers信息，ApplyConfChange 返回值，动态变化
+		c.peers = conState.Nodes // ConfState 每次配置变更（AddNode/RemoveNode）后更新
+	}
 	raft := &Raft{
 		id:               c.ID,
 		RaftLog:          newLog(c.Storage),
@@ -428,7 +431,7 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 	}
 }
 
-// TODO 待优化
+// TODO 待优化.md
 func (r *Raft) updateCommit() {
 	// 找到大多数节点都确认的 index
 	// 遍历所有可能的 commit index，看是否超过半数
@@ -562,7 +565,7 @@ func (r *Raft) handleRequestVoteResponse(m pb.Message) {
 }
 
 // handleAppendEntries handle AppendEntries RPC request
-// TODO 待优化， 目前的实现过于简单，效率不高， 可以通过二分查找来优化日志匹配的效率，follower返回第一个冲突的日志的 index 和 term，leader 根据这个信息来回退日志，直到找到匹配的日志为止
+// TODO 待优化.md， 目前的实现过于简单，效率不高， 可以通过二分查找来优化日志匹配的效率，follower返回第一个冲突的日志的 index 和 term，leader 根据这个信息来回退日志，直到找到匹配的日志为止
 func (r *Raft) handleAppendEntries(m pb.Message) {
 	// Your Code Here (2A).
 	if m.Term < r.Term {

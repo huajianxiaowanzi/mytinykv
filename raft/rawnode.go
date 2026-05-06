@@ -201,7 +201,7 @@ func (rn *RawNode) Advance(rd Ready) {
 	// Your Code Here (2A).
 	// 处理完ready后推进状态机
 	rn.Raft.msgs = nil
-	rn.Raft.RaftLog.stabled += uint64(len(rd.CommittedEntries)) // NOTE stabled 指针更新
+	rn.Raft.RaftLog.stabled = rn.Raft.RaftLog.LastIndex()       // NOTE stabled 指针更新
 	rn.Raft.RaftLog.applied += uint64(len(rd.CommittedEntries)) // applied 指针更新
 	if rd.SoftState != nil {                                    // 更新上一次的 SoftState
 		rn.prevSoftSt = rd.SoftState
