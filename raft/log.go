@@ -76,6 +76,8 @@ func newLog(storage Storage) *RaftLog {
 // We need to compact the log entries in some point of time like
 // storage compact stabled log entries prevent the log entries
 // grow unlimitedly in memory
+// 收到快照后或调用Snapshot()后，清理内存中的日志
+// 日志压缩 = 把已经持久化且已应用的旧日志扔掉，只保留最近的，防止内存无限增长。
 func (l *RaftLog) maybeCompact() {
 	// Your Code Here (2C).
 }
