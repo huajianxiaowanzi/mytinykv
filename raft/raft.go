@@ -197,10 +197,10 @@ func newRaft(c *Config) *Raft {
 // current commit index to the given peer. Returns true if a message was sent.
 func (r *Raft) sendAppend(to uint64) bool {
 	// Your Code Here (2A).
-	prevLogIndex := r.Prs[to].Next - 1 // NOTE: 重点！！！ 发送 AppendEntries 消息时，PrevLogIndex 是 follower 上日志不匹配的 index 的前一个位置
-	prevTerm, err := r.RaftLog.Term(prevLogIndex)
+	prevLogIndex := r.Prs[to].Next - 1            // NOTE: 重点！！！ 发送 AppendEntries 消息时，PrevLogIndex 是 follower 上日志不匹配的 index 的前一个位置
+	prevTerm, err := r.RaftLog.Term(prevLogIndex) // 获取任期失败，说明日志已经被压缩，需要发送快照过来
 	if err != nil {
-		// r.sendSnapshot(to)
+		r.sendSnapshot(to)
 		return false
 	}
 
@@ -221,6 +221,24 @@ func (r *Raft) sendAppend(to uint64) bool {
 	}
 	r.msgs = append(r.msgs, m)
 	return true
+}
+
+func (r *Raft) sendSnapshot(to uint64) {
+	snapshot, err := r.RaftLog.storage.Snapshot() // 从持久化存储中获取最近的快照
+	if err != nil {
+		// 生成 Snapshot 的工作是由 region worker 异步执行的，如果 Snapshot 还没有准备好
+		// 此时会返回 ErrSnapshotTemporarilyUnavailable 错误，此时 leader 应该放弃本次 Snapshot Request
+		// 等待下一次再请求 storage 获取 snapshot（通常来说会在下一次 heartbeat response 的时候发送 snapshot）
+		return
+	}
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType:  pb.MessageType_MsgSnapshot,
+		From:     r.id,
+		To:       to,
+		Term:     r.Term,
+		Snapshot: &snapshot,
+	})
+	r.Prs[to].Next = snapshot.Metadata.Index + 1
 }
 
 // sendHeartbeat sends a heartbeat RPC to the given peer.
@@ -672,6 +690,35 @@ func (r *Raft) handleHeartbeatResponse(m pb.Message) {
 // handleSnapshot handle Snapshot RPC request
 func (r *Raft) handleSnapshot(m pb.Message) {
 	// Your Code Here (2C).
+	resp := pb.Message{
+		MsgType: pb.MessageType_MsgAppendResponse,
+		From:    r.id,
+		To:      m.From,
+		Term:    r.Term,
+	}
+	meta := m.Snapshot.Metadata
+	// 1.如果 term 小于自身的 term 直接拒绝这次快照的数据
+	if m.Term < r.Term {
+		resp.Reject = true
+	} else if r.RaftLog.committed >= meta.Index { // 2. 如果已经提交的日志大于等于快照中的日志，也需要拒绝这次快照
+		resp.Reject = true
+		resp.Index = r.RaftLog.committed // 告诉leader我已经提交到这里了
+	} else {
+		r.becomeFollower(m.Term, m.From)
+		r.RaftLog.dummyIndex = meta.Index + 1
+		r.RaftLog.committed = meta.Index
+		r.RaftLog.applied = meta.Index
+		r.RaftLog.stabled = meta.Index
+		r.RaftLog.pendingSnapshot = m.Snapshot // NOTE Raft层只更新元数据， 实际持久化由上层 raftstore负责,这里只是暂存快照
+		r.RaftLog.entries = make([]pb.Entry, 0)
+		// 同步集群配置信息
+		r.Prs = make(map[uint64]*Progress)
+		for _, id := range meta.ConfState.Nodes {
+			r.Prs[id] = &Progress{Next: r.RaftLog.LastIndex() + 1}
+		}
+		resp.Index = meta.Index
+	}
+	r.msgs = append(r.msgs, resp)
 }
 
 // addNode add a new node to raft group

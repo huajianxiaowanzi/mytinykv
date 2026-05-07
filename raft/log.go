@@ -80,6 +80,13 @@ func newLog(storage Storage) *RaftLog {
 // 日志压缩 = 把已经持久化且已应用的旧日志扔掉，只保留最近的，防止内存无限增长。
 func (l *RaftLog) maybeCompact() {
 	// Your Code Here (2C).
+	newFirst, _ := l.storage.FirstIndex() // TODO 之前的都是快照了的，可以丢弃。只保留后续的日志即可
+	if newFirst > l.dummyIndex {
+		entries := l.entries[newFirst-l.dummyIndex:]
+		l.entries = make([]pb.Entry, 0)
+		l.entries = append(l.entries, entries...)
+	}
+	l.dummyIndex = newFirst
 }
 
 // allEntries return all the entries not compacted.
@@ -125,12 +132,16 @@ func (l *RaftLog) LastIndex() uint64 {
 // Term return the term of the entry in the given index
 func (l *RaftLog) Term(i uint64) (uint64, error) {
 	// Your Code Here (2A).
-	// 先查 entries（未持久化的日志）
+	// 查 entries（未持久化的日志）
 	if i >= l.dummyIndex {
 		offset := i - l.dummyIndex
 		if offset < uint64(len(l.entries)) {
 			return l.entries[offset].Term, nil
 		}
+	}
+	// 快照中的日志从快照中互获取任期， 通过TestRestoreSnapshot2C
+	if l.pendingSnapshot != nil && i == l.pendingSnapshot.Metadata.Index {
+		return l.pendingSnapshot.Metadata.Term, nil
 	}
 	// 再查 storage（已持久化的日志）
 	return l.storage.Term(i)
