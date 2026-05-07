@@ -150,7 +150,8 @@ type Raft struct {
 	// Follow the procedure defined in section 3.10 of Raft phd thesis.
 	// (https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf)
 	// (Used in 3A leader transfer)
-	leadTransferee uint64
+	leadTransferee  uint64
+	transferElapsed int // 用于计时 transfer 的时间
 
 	// Only one conf change may be pending (in the log, but not yet
 	// applied) at a time. This is enforced via PendingConfIndex, which
@@ -381,6 +382,16 @@ func (r *Raft) Step(m pb.Message) error {
 		case pb.MessageType_MsgHup:
 			r.becomeCandidate()
 			r.broadcastRequestVote()
+		case pb.MessageType_MsgTimeoutNow: // 收到leader发来的立即开始选举
+			r.handleTimeoutNowRequest(m) // MessageType_MsgHup
+		case pb.MessageType_MsgTransferLeader:
+			//Local Msg，用于上层请求转移 Leader
+			//要求领导转移其领导权
+			// 非 leader 收到领导权禅让消息，需要转发给 leader
+			if r.Lead != None {
+				m.To = r.Lead
+				r.msgs = append(r.msgs, m)
+			}
 		}
 	case StateCandidate:
 		switch m.MsgType {
@@ -397,6 +408,14 @@ func (r *Raft) Step(m pb.Message) error {
 		case pb.MessageType_MsgHup:
 			r.becomeCandidate()
 			r.broadcastRequestVote()
+		case pb.MessageType_MsgTransferLeader:
+			//Local Msg，用于上层请求转移 Leader
+			//要求领导转移其领导权
+			// 非 leader 收到领导权禅让消息，需要转发给 leader
+			if r.Lead != None {
+				m.To = r.Lead
+				r.msgs = append(r.msgs, m)
+			}
 		}
 	case StateLeader:
 		switch m.MsgType {
@@ -414,6 +433,8 @@ func (r *Raft) Step(m pb.Message) error {
 			r.handleHeartbeatResponse(m)
 		case pb.MessageType_MsgSnapshot:
 			r.handleSnapshot(m)
+		case pb.MessageType_MsgTransferLeader: // 上层发给leader，要求其禅让
+			r.handleTransferLeader(m)
 		case pb.MessageType_MsgBeat: // NOTE: leader 收到 MsgBeat 消息后向所有 follower 发送心跳, 供测试使用
 			// 向所有 follower 发送心跳
 			for id := range r.Prs {
@@ -424,6 +445,46 @@ func (r *Raft) Step(m pb.Message) error {
 		}
 	}
 	return nil
+}
+
+func (r *Raft) handleTransferLeader(m pb.Message) {
+	// 判断消息发送者是否在集群中
+	if _, ok := r.Prs[m.From]; !ok {
+		return
+	}
+	// 如果要禅让给leader自己，拒绝。 m.From 就是要新leader
+	if m.From == r.id {
+		return
+	}
+	// 判断是否有转让流程正在进行，如果是相同节点的转让流程就返回，否则的话终止上一个转让流程
+	if r.leadTransferee != None {
+		if r.leadTransferee == m.From { // 此前就有 这个禅让请求，所有停止第二个禅让。
+			return
+		}
+		r.leadTransferee = None // 丢弃之前的 禅让请求
+	}
+	r.leadTransferee = m.From
+	r.transferElapsed = 0
+	if r.Prs[m.From].Match == r.RaftLog.LastIndex() { // 发送者的日志和leader相同， 直接禅让
+		r.sendTimeoutNow(m.From)
+	} else {
+		r.sendAppend(m.From) // 同步新日志，Leader在接收到日志复制的response的时候继续禅让
+	}
+}
+
+// 3A
+func (r *Raft) sendTimeoutNow(to uint64) {
+	// 发送任期超时消息， follower收到这个消息，立马开始选举
+	r.msgs = append(r.msgs, pb.Message{MsgType: pb.MessageType_MsgTimeoutNow, From: r.id, To: to})
+}
+
+// 3A
+func (r *Raft) handleTimeoutNowRequest(m pb.Message) {
+	if _, ok := r.Prs[r.id]; !ok {
+		return
+	}
+	// 直接发起选举
+	r.Step(pb.Message{MsgType: pb.MessageType_MsgHup})
 }
 
 func (r *Raft) handleAppendResponse(m pb.Message) {
@@ -447,8 +508,17 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 	if r.RaftLog.committed > oldCommitted {
 		r.broadcastAppendEntry() // NOTE committed 发生变化了，说明有新的日志可以提交了，广播 AppendEntries 消息让 follower 也提交
 	}
+
+	// 3A
+	// 由于follower 的日志不是最新的，所以leader没法禅让，leader给follower append日志，当leader收到 append的响应时， 继续禅让
+	if r.leadTransferee == m.From && r.Prs[m.From].Match == r.RaftLog.LastIndex() {
+		// AppendEntryResponse 回复来自 leadTransferee，检查日志是否是最新的
+		// 如果 leadTransferee 达到了最新的日志则立即发起领导权禅让
+		r.sendTimeoutNow(m.From)
+	}
 }
 
+// 是更新 Leader 的 committed 索引
 // TODO 待优化.md
 func (r *Raft) updateCommit() {
 	// 找到大多数节点都确认的 index
@@ -724,9 +794,31 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 // addNode add a new node to raft group
 func (r *Raft) addNode(id uint64) {
 	// Your Code Here (3A).
+	if _, ok := r.Prs[id]; !ok {
+		r.Prs[id] = &Progress{Next: r.RaftLog.LastIndex() + 1}
+		r.PendingConfIndex = None // 清除 PendingConfIndex 表示当前没有未完成的配置更新
+	}
+
 }
 
 // removeNode remove a node from raft group
 func (r *Raft) removeNode(id uint64) {
 	// Your Code Here (3A).
+	if _, ok := r.Prs[id]; !ok {
+		return
+	}
+	// 从 Prs 删除节点 → 集群成员减少
+	delete(r.Prs, id)
+	// 如果移除的节点是领导权转移目标，取消转移
+	if r.leadTransferee == id {
+		r.leadTransferee = None
+	}
+	// 移除节点会降低多数派门槛，可能导致之前无法提交的日志现在可以提交了
+	if r.State == StateLeader {
+		oldCommitted := r.RaftLog.committed
+		r.updateCommit() // Leader 更新 committed 索引，找到大多数节点都已确认的最高日志索引。
+		if r.RaftLog.committed > oldCommitted {
+			r.broadcastAppendEntry()
+		}
+	}
 }
